@@ -9252,6 +9252,72 @@ function createWeatherRain(scene, camera) {
   };
 }
 
+function createWeatherSnow(scene, camera, renderer) {
+  const seeds = new Float32Array(560 * 3);
+  for (let index = 0; index < seeds.length; index++) seeds[index] = Math.random();
+  const geometry = new bi();
+  geometry.setAttribute("position", new mi(seeds, 3));
+  const uniforms = {snowTime: {value: 0}, snowLevel: {value: 0}, pixelRatio: {value: 1}};
+  const material = new Cg({
+    uniforms, transparent: true, depthWrite: false,
+    vertexShader: `
+      uniform float snowTime, snowLevel, pixelRatio;
+      varying float flakeAlpha;
+      void main() {
+        float phase = position.x * 25.0 + position.z * 14.0;
+        float fall = fract(position.y - snowTime * (0.079 + position.z * 0.048));
+        vec3 center = vec3((position.x - 0.5) * 30.0, fall * 16.0 - 5.0, (position.z - 0.5) * 30.0);
+        center.x += 0.62 * sin(snowTime * 1.15 + phase);
+        center.z += 0.34 * cos(snowTime * 0.87 + phase);
+        float distanceToEye = length(center);
+        flakeAlpha = snowLevel * (0.49 + 0.36 * position.y)
+          * smoothstep(1.4, 3.4, distanceToEye) * (1.0 - smoothstep(11.0, 20.0, distanceToEye))
+          * smoothstep(0.0, 0.08, fall) * (1.0 - smoothstep(0.95, 1.0, fall));
+        vec4 viewPosition = modelViewMatrix * vec4(center, 1.0);
+        gl_PointSize = pixelRatio * clamp((26.0 + 24.0 * position.x) / max(2.0, -viewPosition.z), 1.5, 7.2);
+        gl_Position = projectionMatrix * viewPosition;
+      }
+    `,
+    fragmentShader: `
+      varying float flakeAlpha;
+      void main() {
+        float mask = 1.0 - smoothstep(0.12, 0.5, length(gl_PointCoord - 0.5));
+        gl_FragColor = vec4(0.83, 0.90, 1.0, flakeAlpha * mask);
+        #include <colorspace_fragment>
+      }
+    `,
+  });
+  const snow = new jC(geometry, material);
+  snow.name = "Weather snow";
+  snow.visible = false;
+  snow.frustumCulled = false;
+  scene.add(snow);
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let lastFrame = -Infinity;
+
+  return {
+    setLevel(level) {
+      uniforms.snowLevel.value = level;
+    },
+    update(now) {
+      const wasVisible = snow.visible;
+      snow.visible = uniforms.snowLevel.value > .006 && !reducedMotion.matches && !document.hidden;
+      if (!snow.visible) return wasVisible;
+      snow.position.copy(camera.position);
+      uniforms.pixelRatio.value = renderer.getPixelRatio();
+      if (wasVisible && now - lastFrame < 1000 / 24) return false;
+      uniforms.snowTime.value = now / 1000;
+      lastFrame = now;
+      return true;
+    },
+    dispose() {
+      snow.removeFromParent();
+      geometry.dispose();
+      material.dispose();
+    },
+  };
+}
+
 function createDaylightController(scene, camera, renderer, invalidate, entranceLighting) {
   const sun = scene.children.find(object => object.isDirectionalLight);
   const hemisphere = scene.children.find(object => object.isHemisphereLight);
@@ -9272,6 +9338,7 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
     skyOpacity: 1,
     cloudCover: 0,
     rain: 0,
+    snow: 0,
     fogNear: scene.fog?.near ?? 168,
     fogFar: scene.fog?.far ?? 830,
     dusk: 0,
@@ -9338,6 +9405,8 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
       sky: "#8793a0", horizon: "#c0c8ce", nightSky: "#1a2233", nightHorizon: "#364357"},
     rain: {cloud: 1, rain: .96, direct: .25, fill: .84, reflection: .64, shadow: .23, fog: .56,
       sky: "#556578", horizon: "#9eaebc", nightSky: "#111b2b", nightHorizon: "#2d4056"},
+    snow: {cloud: .94, rain: 0, snow: .97, direct: .35, fill: 1.02, reflection: .78, shadow: .31, fog: .64,
+      sky: "#8394a8", horizon: "#cdd8e2", nightSky: "#182540", nightHorizon: "#3b516d"},
   };
   const uniforms = {
     zenith: {value: original.zenith.clone()},
@@ -9411,7 +9480,7 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
   scene.add(sky);
 
   const colorKeys = ["zenith", "horizon", "glow", "sun", "ambient", "ground", "fog"];
-  const numberKeys = ["skyOpacity", "dusk", "starlight", "cloudCover", "rain", "fogNear", "fogFar",
+  const numberKeys = ["skyOpacity", "dusk", "starlight", "cloudCover", "rain", "snow", "fogNear", "fogFar",
     "direct", "fill", "reflection", "exposure", "shadow", "entrance"];
   const cloneProfile = profile => {
     const copy = {...profile, offset: profile.offset.clone()};
@@ -9422,6 +9491,7 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
   let period = "original";
   let weather = "clear";
   let rainEffect;
+  let snowEffect;
   let transition = null;
 
   function targetProfile() {
@@ -9443,6 +9513,7 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
     profile.starlight *= 1 - preset.cloud;
     profile.cloudCover = preset.cloud;
     profile.rain = preset.rain;
+    profile.snow = preset.snow ?? 0;
     return profile;
   }
 
@@ -9461,6 +9532,8 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
     }
     if (current.rain > 0 && !rainEffect) rainEffect = createWeatherRain(scene, camera);
     rainEffect?.setLevel(current.rain);
+    if (current.snow > 0 && !snowEffect) snowEffect = createWeatherSnow(scene, camera, renderer);
+    snowEffect?.setLevel(current.snow);
     scene.environmentIntensity = current.reflection;
     renderer.toneMappingExposure = current.exposure;
     entranceLighting?.apply(current.entrance);
@@ -9511,7 +9584,9 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
         transition.shadowStep = step;
         if (progress === 1) transition = null;
       }
-      if (rainEffect?.update(now)) invalidate();
+      const rainFrame = rainEffect?.update(now);
+      const snowFrame = snowEffect?.update(now);
+      if (rainFrame || snowFrame) invalidate();
     },
     dispose() {
       sky.removeFromParent();
@@ -9519,6 +9594,7 @@ function createDaylightController(scene, camera, renderer, invalidate, entranceL
       material.dispose();
       entranceLighting?.dispose();
       rainEffect?.dispose();
+      snowEffect?.dispose();
     },
   };
 }
